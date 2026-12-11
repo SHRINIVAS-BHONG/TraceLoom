@@ -12,7 +12,9 @@ import {
   getOverviewKPIs,
   getLatencyHeatmap,
   searchTraces,
+  searchSpanLogs,
 } from './db/aggregations.js';
+import { seedRecentHistory } from './db/seedRecentHistory.js';
 import { BoundedRingBuffer } from './ingestion/ringBuffer.js';
 import { TailSampler } from './ingestion/tailSampler.js';
 import { buildCausalTree, computeCriticalPath } from './analysis/criticalPath.js';
@@ -27,8 +29,13 @@ export async function createCollectorApp({
   assemblyWindowMs = Number(process.env.ASSEMBLY_WINDOW_MS || 2500),
   healthySamplePct = Number(process.env.HEALTHY_SAMPLE_PCT || 15),
   ringCapacity = RING_BUFFER_CAPACITY,
+  skipSeed = false,
 } = {}) {
   const { db } = await connectAndInitCollections();
+  if (!skipSeed) {
+    await seedRecentHistory(db, 15);
+  }
+
   const ringBuffer = new BoundedRingBuffer(ringCapacity);
 
   const app = express();
@@ -55,7 +62,6 @@ export async function createCollectorApp({
   });
   tailSampler.start();
 
-  // Track active chaos flags locally as well
   let activeChaosState = {
     normalLoad: true,
     dbRowLock: false,
@@ -71,7 +77,7 @@ export async function createCollectorApp({
     try {
       const rb = ringBuffer.getStats();
       const tsStats = tailSampler.getStats();
-      const slo = await getServiceSLOStats(db, 5);
+      const slo = await getServiceSLOStats(db, { windowMinutes: 5 });
       const alerts = [];
       for (const s of slo) {
         if (s.p99Ms > 400) {
@@ -125,9 +131,36 @@ export async function createCollectorApp({
       });
     }
 
-    return res.status(202).json({
-      accepted: result.count,
-    });
+    return res.status(202).json({ accepted: result.count });
+  });
+
+  // 1b. Correlated structured logs ingestion
+  app.post('/v1/logs', async (req, res, next) => {
+    try {
+      const rawLogs = req.body?.logs;
+      if (!Array.isArray(rawLogs)) {
+        return res.status(400).json({ error: 'Expected { logs: [...] } array' });
+      }
+      if (rawLogs.length === 0) return res.status(202).json({ accepted: 0 });
+
+      const docs = rawLogs.map((l) => ({
+        timestamp: l.timestamp ? new Date(l.timestamp) : new Date(),
+        timestampUs: Number(l.timestampUs || Date.now() * 1000),
+        traceId: String(l.traceId || ''),
+        spanId: String(l.spanId || ''),
+        serviceName: l.serviceName || 'unknown',
+        level: (l.level || 'INFO').toUpperCase(),
+        message: String(l.message || ''),
+        errorCode: l.errorCode || null,
+        stack: l.stack || null,
+        fields: l.fields || {},
+      }));
+
+      await db.collection('span_logs').insertMany(docs, { ordered: false });
+      return res.status(202).json({ accepted: docs.length });
+    } catch (err) {
+      next(err);
+    }
   });
 
   app.get('/api/health', (req, res) => {
@@ -140,29 +173,35 @@ export async function createCollectorApp({
     });
   });
 
-  // 2. MongoDB 7 $percentile Overview & Service SLO Stats
+  // 2. MongoDB 7 $percentile Overview & Service SLO Stats (unified filter parity)
   app.get('/api/metrics/overview', async (req, res, next) => {
     try {
-      const windowMinutes = Math.max(1, Number(req.query.windowMinutes || 15));
-      const service = req.query.service || 'ALL';
+      const filters = {
+        windowMinutes: Math.max(1, Number(req.query.windowMinutes || 15)),
+        service: req.query.service || 'ALL',
+        status: req.query.status || 'ALL',
+        minDurationUs: req.query.minDurationUs ?? null,
+        maxDurationUs: req.query.maxDurationUs ?? null,
+      };
       const [kpis, services] = await Promise.all([
-        getOverviewKPIs(db, windowMinutes, service),
-        getServiceSLOStats(db, windowMinutes),
+        getOverviewKPIs(db, filters),
+        getServiceSLOStats(db, filters),
       ]);
-      res.json({ kpis, services, windowMinutes });
+      res.json({ kpis, services, windowMinutes: filters.windowMinutes });
     } catch (err) {
       next(err);
     }
   });
 
-  // 3. 2D Log-Latency Heatmap
+  // 3. 2D Auto-Framed Latency Heatmap (unified filter parity)
   app.get('/api/metrics/heatmap', async (req, res, next) => {
     try {
-      const windowMinutes = Math.max(1, Number(req.query.windowMinutes || 15));
-      const service = req.query.service || 'ALL';
       const heatmap = await getLatencyHeatmap(db, {
-        windowMinutes,
-        service,
+        windowMinutes: Math.max(1, Number(req.query.windowMinutes || 15)),
+        service: req.query.service || 'ALL',
+        status: req.query.status || 'ALL',
+        minDurationUs: req.query.minDurationUs ?? null,
+        maxDurationUs: req.query.maxDurationUs ?? null,
         timeBuckets: Number(req.query.timeBuckets || 48),
         latencyBuckets: Number(req.query.latencyBuckets || 24),
       });
@@ -192,6 +231,21 @@ export async function createCollectorApp({
     }
   });
 
+  // 4b. Structured Logs query endpoint
+  app.get('/api/logs', async (req, res, next) => {
+    try {
+      const logs = await searchSpanLogs(db, {
+        level: req.query.level || 'ERROR',
+        service: req.query.service || 'ALL',
+        windowMinutes: Number(req.query.windowMinutes || 60),
+        limit: Number(req.query.limit || 150),
+      });
+      res.json({ logs });
+    } catch (err) {
+      next(err);
+    }
+  });
+
   // 5. P50 vs P99 Trace Diff Comparator (registered BEFORE :traceId)
   app.get('/api/traces/diff', async (req, res, next) => {
     try {
@@ -209,7 +263,6 @@ export async function createCollectorApp({
       if (baselineId) {
         baselineSummary = await db.collection('trace_summaries').findOne({ traceId: baselineId });
       } else {
-        // Auto-select healthy P50-band trace for same rootService + rootOperation in last hour
         const oneHourAgo = new Date(Date.now() - 60 * 60_000);
         const candidates = await db
           .collection('trace_summaries')
@@ -256,27 +309,44 @@ export async function createCollectorApp({
     }
   });
 
-  // 6. Deep Trace Flamegraph & Critical-Path Solver
+  // 6. Deep Trace Flamegraph, Critical-Path Solver, & Correlated Logs hydration
   app.get('/api/traces/:traceId', async (req, res, next) => {
     try {
       const { traceId } = req.params;
-      const [summary, spans] = await Promise.all([
+      const [summary, spans, rawLogs] = await Promise.all([
         db.collection('trace_summaries').findOne({ traceId }),
         db.collection('spans').find({ traceId }).sort({ startUs: 1 }).toArray(),
+        db.collection('span_logs').find({ traceId }).sort({ timestamp: 1 }).toArray(),
       ]);
 
       if (!summary && spans.length === 0) {
         return res.status(404).json({ error: `Trace "${traceId}" not found` });
       }
 
+      const logsBySpanId = {};
+      const errorSpanIds = new Set();
+      for (const log of rawLogs) {
+        if (!logsBySpanId[log.spanId]) logsBySpanId[log.spanId] = [];
+        logsBySpanId[log.spanId].push(log);
+        if (log.level === 'ERROR') errorSpanIds.add(log.spanId);
+      }
+
       const tree = buildCausalTree(spans);
       const criticalPath = computeCriticalPath(tree);
       const flamegraph = packFlamegraphRows(tree, criticalPath);
+
+      for (const row of flamegraph.rows) {
+        for (const s of row) {
+          s.hasErrorLog = errorSpanIds.has(s.spanId);
+          s.logCount = (logsBySpanId[s.spanId] || []).length;
+        }
+      }
 
       res.json({
         summary,
         criticalPath,
         flamegraph,
+        logsBySpanId,
       });
     } catch (err) {
       next(err);
@@ -300,7 +370,6 @@ export async function createCollectorApp({
     try {
       const patch = req.body || {};
 
-      // Trigger high-throughput 15,000+ spans/sec RingBuffer burst stress directly if requested
       if (patch.burstStress === true) {
         activeChaosState = { ...activeChaosState, burstStress: true };
         runInternalBurstStress(PORT, () => {
@@ -346,10 +415,6 @@ export async function createCollectorApp({
   return { app, httpServer, io, ringBuffer, tailSampler, db, cleanup };
 }
 
-/**
- * Generates an intense synthetic burst (~18,000 spans/sec) for 3.5 seconds so the
- * RingBuffer visibly hits 100% and triggers HTTP 429 load-shedding in the live gauge.
- */
 function runInternalBurstStress(port, onDone) {
   const startedAt = Date.now();
   const hex = (n) => Math.random().toString(16).slice(2).padEnd(n, '0').slice(0, n);
@@ -386,12 +451,11 @@ function runInternalBurstStress(port, onDone) {
   }, 30);
 }
 
-// Start server when executed directly
 if (process.argv[1] && process.argv[1].endsWith('server.js')) {
   createCollectorApp()
     .then(({ httpServer, cleanup }) => {
       httpServer.listen(PORT, () => {
-        console.log(`[CollectorAPI] Listening on http://localhost:${PORT} (POST /v1/traces, Socket.io /telemetry)`);
+        console.log(`[CollectorAPI] Listening on http://localhost:${PORT} (POST /v1/traces, /v1/logs, Socket.io /telemetry)`);
       });
 
       const shutdown = async () => {

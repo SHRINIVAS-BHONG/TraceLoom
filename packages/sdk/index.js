@@ -11,7 +11,7 @@ function nowUs() {
 /**
  * Zero-dependency OpenTelemetry-compatible Node.js instrumentation SDK.
  * Propagates W3C `traceparent` headers across HTTP boundaries and tracks
- * async child spans via AsyncLocalStorage without blocking the event loop.
+ * async child spans & correlated structured logs via AsyncLocalStorage.
  */
 export class TraceLoomSDK {
   constructor({
@@ -26,11 +26,14 @@ export class TraceLoomSDK {
     this.environment = environment;
     this.maxBatchSize = maxBatchSize;
     this.queue = [];
+    this.logQueue = [];
     this.flushing = false;
+    this.flushingLogs = false;
     this.droppedLocal = 0;
 
     this.timer = setInterval(() => {
       this.flush();
+      this.flushLogs();
     }, flushIntervalMs);
     this.timer.unref();
   }
@@ -103,7 +106,13 @@ export class TraceLoomSDK {
       } catch (err) {
         statusCode = 'ERROR';
         attrs['error.message'] = err?.message || String(err);
-        if (err?.stack) attrs['error.stack'] = String(err.stack).slice(0, 600);
+        if (err?.code) attrs['error.code'] = err.code;
+        if (err?.stack) attrs['error.stack'] = String(err.stack).slice(0, 700);
+        this.log('ERROR', err?.message || String(err), {
+          code: err?.code || null,
+          stack: err?.stack ? String(err.stack).slice(0, 700) : null,
+          operation: operationName,
+        });
         throw err;
       } finally {
         const endUs = nowUs();
@@ -120,6 +129,35 @@ export class TraceLoomSDK {
         });
       }
     });
+  }
+
+  /**
+   * Emits a structured JSON log automatically correlated to the active
+   * AsyncLocalStorage { traceId, spanId }.
+   */
+  log(level, message, fields = {}) {
+    const ctx = traceContext.getStore();
+    if (!ctx) return;
+
+    if (this.logQueue.length >= 3000) return;
+
+    const timestampUs = nowUs();
+    this.logQueue.push({
+      timestamp: new Date(timestampUs / 1000).toISOString(),
+      timestampUs,
+      traceId: ctx.traceId,
+      spanId: ctx.spanId,
+      serviceName: this.serviceName,
+      level: level || 'INFO',
+      message,
+      errorCode: fields.code || null,
+      stack: fields.stack || null,
+      fields,
+    });
+
+    if (this.logQueue.length >= 100) {
+      this.flushLogs();
+    }
   }
 
   /**
@@ -183,8 +221,25 @@ export class TraceLoomSDK {
     }
   }
 
-  shutdown() {
+  async flushLogs() {
+    if (this.flushingLogs || this.logQueue.length === 0) return;
+    this.flushingLogs = true;
+    try {
+      while (this.logQueue.length > 0) {
+        const logs = this.logQueue.splice(0, 100);
+        await fetch(`${this.collectorUrl}/v1/logs`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ logs }),
+        }).catch(() => {});
+      }
+    } finally {
+      this.flushingLogs = false;
+    }
+  }
+
+  async shutdown() {
     clearInterval(this.timer);
-    return this.flush();
+    await Promise.all([this.flush(), this.flushLogs()]);
   }
 }

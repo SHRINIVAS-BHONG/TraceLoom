@@ -1,16 +1,34 @@
+import { ROUTE_MIX } from './src/ambientProfile.js';
+
 /**
- * Continuous synthetic traffic generator driving requests through the 5-service
- * Chaos Lab cluster at the configured RPS.
+ * Continuous synthetic traffic generator driving weighted multi-endpoint traffic
+ * across the 5-service Chaos Lab cluster.
  */
 export function startTrafficGenerator({ gatewayUrl = 'http://localhost:5001', chaosState }) {
   let active = true;
 
+  function pickRoute() {
+    const r = Math.random();
+    let acc = 0;
+    for (const route of ROUTE_MIX) {
+      acc += route.weight;
+      if (r <= acc) return route;
+    }
+    return ROUTE_MIX[0];
+  }
+
   async function fireOne() {
     if (!active) return;
+    const route = pickRoute();
     try {
-      await fetch(`${gatewayUrl}/checkout`, { signal: AbortSignal.timeout(4000) });
+      await fetch(`${gatewayUrl}${route.path}`, {
+        method: route.method,
+        headers: route.method === 'POST' ? { 'Content-Type': 'application/json' } : undefined,
+        body: route.method === 'POST' ? JSON.stringify({ orderId: `ord-${Date.now()}` }) : undefined,
+        signal: AbortSignal.timeout(4000),
+      });
     } catch {
-      // Errors are expected during Chaos 503 fault injection
+      // Expected during organic faults & chaos injection
     }
   }
 
@@ -22,7 +40,7 @@ export function startTrafficGenerator({ gatewayUrl = 'http://localhost:5001', ch
     setTimeout(tick, intervalMs);
   };
 
-  setTimeout(tick, 1200);
+  setTimeout(tick, 1000);
 
   return {
     stop() {

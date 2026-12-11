@@ -1,19 +1,22 @@
-import React from 'react';
+import React, { useMemo, useState } from 'react';
 import { ArrowLeft } from 'lucide-react';
 import { useTelemetryStore } from '../store/useTelemetryStore.js';
 import { formatUs } from '../canvas/flamegraphEngine.js';
 import FlamegraphViewer from './FlamegraphViewer.jsx';
 
-const BADGE_STYLE = {
-  NEW_N_PLUS_1: 'bg-[#ef4444]/15 text-[#ef4444] border-[#ef4444]/40',
-  REGRESSED: 'bg-[#f59e0b]/15 text-[#fbbf24] border-[#f59e0b]/40',
-  IMPROVED: 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30',
-  UNCHANGED: 'bg-[#181b22] text-[#6b7280] border-[#22252e]',
-};
-
 export default function TraceDiffView() {
   const { diffResult, diffLoading, diffError, traces, compareWithP50, setScreen } =
     useTelemetryStore();
+  const [rankMode, setRankMode] = useState('self'); // 'self' | 'total'
+
+  const targetSummary = diffResult?.targetSummary;
+  const dropdownTraces = useMemo(() => {
+    const base = (traces || []).slice(0, 25);
+    if (targetSummary && !base.some((t) => t.traceId === targetSummary.traceId)) {
+      return [targetSummary, ...base];
+    }
+    return base;
+  }, [traces, targetSummary]);
 
   if (diffLoading) {
     return (
@@ -41,15 +44,23 @@ export default function TraceDiffView() {
 
   const {
     baselineSummary,
-    targetSummary,
     targetFlamegraph,
     diffs,
     diffByKey,
-    durationRegressions,
     callCountRegressions,
   } = diffResult;
 
+  const deltaField = rankMode === 'self' ? 'deltaSelfUs' : 'deltaTotalUs';
   const totalDeltaUs = targetSummary.durationUs - baselineSummary.durationUs;
+
+  const topDurationCulprits = [...diffs]
+    .filter((d) => (d[deltaField] ?? 0) > 0 && d.classification !== 'NEW_N_PLUS_1')
+    .sort((a, b) => (b[deltaField] ?? 0) - (a[deltaField] ?? 0))
+    .slice(0, 3);
+
+  const sortedDiffRows = [...diffs].sort(
+    (a, b) => Math.abs(b[deltaField] ?? 0) - Math.abs(a[deltaField] ?? 0)
+  );
 
   const syntheticDetail = {
     summary: targetSummary,
@@ -76,15 +87,15 @@ export default function TraceDiffView() {
         </div>
 
         <div className="flex items-center gap-3 text-xs font-mono tabular-nums">
-          {traces?.length > 0 && (
+          {dropdownTraces.length > 0 && (
             <select
               value={targetSummary.traceId}
               onChange={(e) => compareWithP50(e.target.value)}
-              className="h-7 max-w-[210px] rounded border border-[#22252e] bg-[#0c0d10] px-2 font-mono text-[11px] text-[#d8dee9] focus:outline-none"
+              className="h-7 max-w-[215px] rounded border border-[#22252e] bg-[#0c0d10] px-2 font-mono text-[11px] text-[#d8dee9] focus:outline-none"
             >
-              {traces.slice(0, 25).map((t) => (
+              {dropdownTraces.map((t) => (
                 <option key={t.traceId} value={t.traceId}>
-                  Target: {t.traceId.slice(0, 8)} · {(t.durationUs / 1000).toFixed(1)}ms
+                  Target: {t.traceId.slice(0, 8)} · {(t.durationUs / 1000).toFixed(2)}ms
                 </option>
               ))}
             </select>
@@ -108,21 +119,42 @@ export default function TraceDiffView() {
         </div>
       </div>
 
-      {/* Duration vs Call-Count Regression Summary */}
+      {/* Duration (Self vs Total toggle) vs Call-Count Regressions */}
       <div className="grid grid-cols-1 md:grid-cols-2 divide-y md:divide-y-0 md:divide-x divide-[#22252e] border-b border-[#22252e] bg-[#111318] shrink-0">
         <div className="px-4 py-2.5">
-          <div className="text-[10px] font-mono uppercase tracking-wider text-[#8b93a5] mb-1.5">
-            Duration Regressions
+          <div className="flex items-center justify-between mb-1.5">
+            <span className="text-[10px] font-mono uppercase tracking-wider text-[#8b93a5]">
+              Duration Regressions
+            </span>
+            <div className="flex rounded border border-[#22252e] bg-[#0c0d10] p-0.5 text-[10px] font-mono">
+              <button
+                onClick={() => setRankMode('self')}
+                className={`px-1.5 py-0.5 rounded-[2px] ${
+                  rankMode === 'self' ? 'bg-[#181b22] text-[#eceff4]' : 'text-[#6b7280]'
+                }`}
+              >
+                Self time
+              </button>
+              <button
+                onClick={() => setRankMode('total')}
+                className={`px-1.5 py-0.5 rounded-[2px] ${
+                  rankMode === 'total' ? 'bg-[#181b22] text-[#eceff4]' : 'text-[#6b7280]'
+                }`}
+              >
+                Total time
+              </button>
+            </div>
           </div>
-          {durationRegressions.length === 0 ? (
-            <div className="text-[11px] font-mono text-[#6b7280]">None</div>
+
+          {topDurationCulprits.length === 0 ? (
+            <div className="text-[11px] font-mono text-[#6b7280]">No significant regressions.</div>
           ) : (
-            durationRegressions.map((d) => (
+            topDurationCulprits.map((d) => (
               <div key={d.key} className="flex items-center justify-between text-[11px] font-mono py-0.5">
                 <span className="text-[#d8dee9] truncate pr-2">
                   {d.serviceName} · {d.operationName}
                 </span>
-                <span className="text-[#ef4444] shrink-0">+{formatUs(d.deltaTotalUs)}</span>
+                <span className="text-[#ef4444] shrink-0">+{formatUs(d[deltaField])}</span>
               </div>
             ))
           )}
@@ -133,7 +165,7 @@ export default function TraceDiffView() {
             Call-Count / N+1 Regressions
           </div>
           {callCountRegressions.length === 0 ? (
-            <div className="text-[11px] font-mono text-[#6b7280]">None</div>
+            <div className="text-[11px] font-mono text-[#6b7280]">No N+1 call explosions detected.</div>
           ) : (
             callCountRegressions.map((d) => (
               <div key={d.key} className="flex items-center justify-between text-[11px] font-mono py-0.5">
@@ -151,54 +183,72 @@ export default function TraceDiffView() {
 
       <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
         <div className="h-[52%] min-h-[180px] border-b border-[#22252e]">
-          <FlamegraphViewer overrideTraceDetail={syntheticDetail} diffByKey={diffByKey} />
+          <FlamegraphViewer
+            overrideTraceDetail={syntheticDetail}
+            diffByKey={diffByKey}
+            diffMetricKey={deltaField}
+          />
         </div>
 
         <div className="flex-1 overflow-y-auto bg-[#0c0d10]">
           <table className="w-full text-left border-collapse text-xs">
             <thead className="sticky top-0 bg-[#111318] border-b border-[#22252e] text-[10px] font-medium uppercase tracking-wider text-[#6b7280]">
               <tr>
-                <th className="px-4 py-1.5">Class</th>
-                <th className="px-3 py-1.5">Service · Operation (Depth)</th>
+                <th className="px-4 py-1.5">Service · Operation</th>
+                <th className="px-3 py-1.5 w-24">Anomaly</th>
                 <th className="px-3 py-1.5 text-right">Calls</th>
-                <th className="px-3 py-1.5 text-right">Base</th>
-                <th className="px-3 py-1.5 text-right">Target</th>
+                <th className="px-3 py-1.5 text-right">Base ({rankMode})</th>
+                <th className="px-3 py-1.5 text-right">Target ({rankMode})</th>
                 <th className="px-4 py-1.5 text-right">Delta</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[#1c1f27] font-mono text-[11px]">
-              {diffs.map((d) => (
-                <tr key={d.key} className="hover:bg-[#161922]">
-                  <td className="px-4 py-1.5">
-                    <span className={`px-1.5 py-0.5 rounded border text-[10px] ${BADGE_STYLE[d.classification]}`}>
-                      {d.classification === 'NEW_N_PLUS_1'
-                        ? `N+1 ×${d.callMultiplier}`
-                        : d.classification}
-                    </span>
-                  </td>
-                  <td className="px-3 py-1.5 text-[#d8dee9]">
-                    {d.serviceName} · <span className="text-[#8b93a5]">{d.operationName}</span>{' '}
-                    <span className="text-[#6b7280]">(d{d.depth})</span>
-                  </td>
-                  <td className="px-3 py-1.5 text-right text-[#8b93a5]">
-                    {d.baselineCount} → {d.targetCount}
-                  </td>
-                  <td className="px-3 py-1.5 text-right text-[#6b7280]">
-                    {formatUs(d.baselineTotalUs)}
-                  </td>
-                  <td className="px-3 py-1.5 text-right text-[#d8dee9]">
-                    {formatUs(d.targetTotalUs)}
-                  </td>
-                  <td
-                    className={`px-4 py-1.5 text-right font-semibold ${
-                      d.deltaTotalUs > 0 ? 'text-[#ef4444]' : 'text-emerald-400'
-                    }`}
-                  >
-                    {d.deltaTotalUs >= 0 ? '+' : ''}
-                    {formatUs(d.deltaTotalUs)}
-                  </td>
-                </tr>
-              ))}
+              {sortedDiffRows.map((d) => {
+                const baseVal = rankMode === 'self' ? d.baselineSelfUs : d.baselineTotalUs;
+                const targetVal = rankMode === 'self' ? d.targetSelfUs : d.targetTotalUs;
+                const deltaVal = d[deltaField] ?? 0;
+
+                return (
+                  <tr key={d.key} className="hover:bg-[#161922]">
+                    <td className="px-4 py-1.5 text-[#d8dee9]">
+                      {d.serviceName} · <span className="text-[#8b93a5]">{d.operationName}</span>{' '}
+                      <span className="text-[#6b7280]">(d{d.depth})</span>
+                    </td>
+                    <td className="px-3 py-1.5">
+                      {d.classification === 'NEW_N_PLUS_1' ? (
+                        <span className="px-1.5 py-0.5 rounded border border-[#ef4444]/40 bg-[#ef4444]/15 text-[#ef4444] text-[10px]">
+                          N+1 ×{d.callMultiplier}
+                        </span>
+                      ) : d.classification === 'NEW' ? (
+                        <span className="px-1.5 py-0.5 rounded border border-[#3b82f6]/40 bg-[#3b82f6]/10 text-[#93c5fd] text-[10px]">
+                          NEW
+                        </span>
+                      ) : null}
+                    </td>
+                    <td className="px-3 py-1.5 text-right text-[#8b93a5]">
+                      {d.baselineCount} → {d.targetCount}
+                    </td>
+                    <td className="px-3 py-1.5 text-right text-[#6b7280]">
+                      {formatUs(baseVal)}
+                    </td>
+                    <td className="px-3 py-1.5 text-right text-[#d8dee9]">
+                      {formatUs(targetVal)}
+                    </td>
+                    <td
+                      className={`px-4 py-1.5 text-right font-semibold ${
+                        deltaVal > 1000
+                          ? 'text-[#ef4444]'
+                          : deltaVal < -1000
+                          ? 'text-emerald-400'
+                          : 'text-[#6b7280]'
+                      }`}
+                    >
+                      {deltaVal >= 0 ? '+' : ''}
+                      {formatUs(deltaVal)}
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         </div>

@@ -1,11 +1,11 @@
 import { getVisibleSliceRange } from './hitTest.js';
 
-// Restrained, high-contrast engineering service palette (muted steel-blue / slate / teal / indigo)
+// Distinct restrained engineering palette; muted slate reserved for unchanged Diff spans
 const SERVICE_COLORS = {
-  'api-gateway': '#3b82f6',
+  'api-gateway': '#2563eb',
   'auth-service': '#6366f1',
   'catalog-service': '#0d9488',
-  'checkout-service': '#64748b',
+  'checkout-service': '#d97706',
   'inventory-db': '#8b5cf6',
 };
 
@@ -13,19 +13,25 @@ function hashColor(name) {
   if (SERVICE_COLORS[name]) return SERVICE_COLORS[name];
   let h = 0;
   for (let i = 0; i < name.length; i++) h = (h * 31 + name.charCodeAt(i)) | 0;
-  const hue = (Math.abs(h) % 90) + 195; // Cool blue-slate range
-  return `hsl(${hue}, 45%, 48%)`;
+  const hue = (Math.abs(h) % 90) + 195;
+  return `hsl(${hue}, 48%, 46%)`;
 }
 
-function getDiffBarColor(diffEntry) {
+function getDiffBarColor(diffEntry, maxDeltaUs, metricKey = 'deltaSelfUs') {
   if (!diffEntry) return '#3f3f46';
   if (diffEntry.classification === 'NEW_N_PLUS_1') return '#ef4444';
-  const deltaMs = diffEntry.deltaTotalUs / 1000;
-  if (deltaMs > 150) return '#dc2626';
-  if (deltaMs > 40) return '#ef4444';
-  if (deltaMs > 8) return '#f87171';
-  if (deltaMs < -15) return '#10b981';
-  return '#475569';
+
+  const deltaUs = diffEntry[metricKey] ?? diffEntry.deltaTotalUs ?? 0;
+  if (Math.abs(deltaUs) < 1000) return '#3f3f46';
+
+  const intensity = Math.min(1, Math.abs(deltaUs) / Math.max(10_000, maxDeltaUs));
+  if (deltaUs > 0) {
+    // Continuous crimson ramp scaled by delta magnitude
+    const alpha = 0.28 + 0.72 * intensity;
+    return `rgba(239, 68, 68, ${alpha.toFixed(2)})`;
+  }
+  const alpha = 0.25 + 0.65 * intensity;
+  return `rgba(16, 185, 129, ${alpha.toFixed(2)})`;
 }
 
 export const ROW_HEIGHT = 23;
@@ -46,6 +52,7 @@ export function renderFlamegraph({
   selectedSpanId,
   hoveredSpanId,
   diffByKey = null,
+  diffMetricKey = 'deltaSelfUs',
 }) {
   if (!canvas || !flamegraph) return;
   const dpr = window.devicePixelRatio || 1;
@@ -70,6 +77,15 @@ export function renderFlamegraph({
 
   const viewSpanUs = Math.max(10, camera.viewEndUs - camera.viewStartUs);
   const pxPerUs = width / viewSpanUs;
+
+  // Compute max delta for continuous Diff color scaling
+  let maxDeltaUs = 10_000;
+  if (diffByKey) {
+    for (const d of Object.values(diffByKey)) {
+      const val = Math.abs(d[diffMetricKey] ?? d.deltaTotalUs ?? 0);
+      if (val > maxDeltaUs) maxDeltaUs = val;
+    }
+  }
 
   // Top microsecond/millisecond ruler
   ctx.fillStyle = '#111318';
@@ -131,7 +147,7 @@ export function renderFlamegraph({
 
       if (diffByKey) {
         const key = `${span.serviceName}::${span.operationName}::${span.depth}`;
-        ctx.fillStyle = getDiffBarColor(diffByKey[key]);
+        ctx.fillStyle = getDiffBarColor(diffByKey[key], maxDeltaUs, diffMetricKey);
       } else if (span.statusCode === 'ERROR') {
         ctx.fillStyle = '#ef4444';
       } else {
@@ -139,6 +155,12 @@ export function renderFlamegraph({
       }
 
       ctx.fillRect(drawX, y, drawW, ROW_HEIGHT);
+
+      // 2px crimson top-border tick on spans with attached ERROR logs
+      if (span.hasErrorLog) {
+        ctx.fillStyle = '#ef4444';
+        ctx.fillRect(drawX, y, drawW, 2);
+      }
 
       if (criticalPathMode && span.isCritical) {
         ctx.fillStyle = '#fbbf24';
@@ -152,7 +174,7 @@ export function renderFlamegraph({
         ctx.strokeRect(drawX + 0.5, y + 0.5, Math.max(1, drawW - 1), ROW_HEIGHT - 1);
       }
 
-      if (drawW >= 44) {
+      if (drawW >= 40) {
         ctx.save();
         ctx.beginPath();
         ctx.rect(drawX + 3, y, drawW - 6, ROW_HEIGHT);

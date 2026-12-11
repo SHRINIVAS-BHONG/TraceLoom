@@ -1,8 +1,9 @@
 import express from 'express';
 import { TraceLoomSDK } from '@traceloom/sdk';
+import { runRealisticWork } from '../src/middleware/ambientBehavior.js';
+import { sampleLatencyMs } from '../src/ambientProfile.js';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const jitter = (min, max) => min + Math.random() * (max - min);
 
 export function createChaosCluster({
   collectorUrl = 'http://localhost:4100',
@@ -22,21 +23,44 @@ export function createChaosCluster({
   dbApp.use(sdks.inventoryDb.expressMiddleware());
   dbApp.post('/reserve', async (req, res) => {
     const locked = Boolean(chaosState.dbRowLock);
-    const result = await sdks.inventoryDb.withSpan(
-      locked ? 'POSTGRES LOCK_INVENTORY' : 'POSTGRES UPDATE inventory',
-      'CLIENT',
-      {
-        'db.system': 'postgresql',
-        'db.operation': locked ? 'LOCK_INVENTORY' : 'UPDATE',
-        'db.statement': 'UPDATE inventory SET reserved = reserved + $1 WHERE sku = $2',
-        ...(locked ? { 'chaos.fault': 'DB_ROW_LOCK' } : {}),
-      },
-      async () => {
-        await sleep(locked ? jitter(360, 520) : jitter(6, 16));
-        return { reserved: true, locked };
-      }
-    );
-    res.json(result);
+    try {
+      await runRealisticWork(sdks.inventoryDb, {
+        service: 'inventory-db',
+        operation: locked ? 'POSTGRES LOCK_INVENTORY' : 'POSTGRES UPDATE inventory',
+        kind: 'CLIENT',
+        medianMs: locked ? 410 : 12,
+        sigma: locked ? 0.25 : 0.48,
+        skipFaultCheck: locked,
+        attributes: {
+          'db.system': 'postgresql',
+          'db.operation': locked ? 'LOCK_INVENTORY' : 'UPDATE',
+          'db.statement': 'UPDATE inventory SET reserved = reserved + $1 WHERE sku = $2',
+          ...(locked ? { 'chaos.fault': 'DB_ROW_LOCK' } : {}),
+        },
+      });
+      res.json({ reserved: true, locked });
+    } catch (err) {
+      res.status(err.statusCode || 500).json({ error: err.message, code: err.code });
+    }
+  });
+
+  dbApp.post('/restock', async (req, res) => {
+    try {
+      await runRealisticWork(sdks.inventoryDb, {
+        service: 'inventory-db',
+        operation: 'POSTGRES UPDATE inventory_restock',
+        kind: 'CLIENT',
+        medianMs: 12,
+        attributes: {
+          'db.system': 'postgresql',
+          'db.operation': 'RESTOCK',
+          'db.statement': 'UPDATE inventory SET available = available + $1 WHERE order_id = $2',
+        },
+      });
+      res.json({ restocked: true });
+    } catch (err) {
+      res.status(err.statusCode || 500).json({ error: err.message, code: err.code });
+    }
   });
 
   // 4. checkout-service (port 5004)
@@ -45,7 +69,8 @@ export function createChaosCluster({
   checkoutApp.use(sdks.checkout.expressMiddleware());
   checkoutApp.post('/process', async (req, res) => {
     try {
-      // Reserve stock in inventory-db via W3C traceparent propagation
+      sdks.checkout.log('INFO', `Starting checkout flow (orderId=${req.body?.orderId || 'ord-1'}, items=3)`);
+
       await sdks.checkout.withSpan(
         'HTTP POST inventory-db/reserve',
         'CLIENT',
@@ -59,36 +84,45 @@ export function createChaosCluster({
             },
             body: JSON.stringify(req.body || {}),
           });
-          if (!r.ok) throw new Error(`inventory-db HTTP ${r.status}`);
-          return r.json();
+          if (!r.ok) {
+            const body = await r.json().catch(() => ({}));
+            const err = new Error(body.error || `inventory-db HTTP ${r.status}`);
+            err.statusCode = r.status;
+            err.code = body.code || `HTTP_${r.status}`;
+            throw err;
+          }
         }
       );
 
-      // Payment charge with optional 503 Retry Storm chaos
       const failStorm = Boolean(chaosState.payment503);
       const maxAttempts = failStorm ? 3 : 1;
       for (let attempt = 1; attempt <= maxAttempts; attempt++) {
         try {
-          await sdks.checkout.withSpan(
-            `payment.charge (attempt ${attempt})`,
-            'CLIENT',
-            {
+          await runRealisticWork(sdks.checkout, {
+            service: 'checkout-service',
+            operation: `payment.charge (attempt ${attempt})`,
+            kind: 'CLIENT',
+            medianMs: 26,
+            sigma: 0.48,
+            skipFaultCheck: failStorm,
+            attributes: {
               'payment.provider': 'stripe',
               'retry.attempt': attempt,
               ...(failStorm ? { 'chaos.fault': 'PAYMENT_503_RETRY_STORM' } : {}),
             },
-            async () => {
-              await sleep(jitter(12, 26));
-              if (failStorm) {
-                const err = new Error(`Upstream Stripe 503 Service Unavailable (attempt ${attempt}/3)`);
-                err.statusCode = 503;
-                throw err;
-              }
-            }
-          );
+          });
+
+          if (failStorm) {
+            const err = new Error(`Upstream Stripe 503 Service Unavailable (attempt ${attempt}/3)`);
+            err.code = 'UPSTREAM_UNAVAILABLE';
+            err.statusCode = 503;
+            sdks.checkout.log('ERROR', err.message, { code: err.code });
+            throw err;
+          }
           break;
         } catch (err) {
           if (attempt < maxAttempts) {
+            sdks.checkout.log('WARN', `payment.charge attempt ${attempt} failed; retrying after ${attempt * 45}ms backoff`);
             await sdks.checkout.withSpan(
               `backoff.sleep (${attempt * 45}ms)`,
               'INTERNAL',
@@ -96,14 +130,50 @@ export function createChaosCluster({
               () => sleep(attempt * 45)
             );
           } else {
-            return res.status(503).json({ error: err.message });
+            return res.status(err.statusCode || 503).json({ error: err.message, code: err.code });
           }
         }
       }
 
       return res.json({ status: 'charged', orderId: req.body?.orderId || 'ord-1' });
     } catch (err) {
-      return res.status(500).json({ error: err.message });
+      return res.status(err.statusCode || 500).json({ error: err.message, code: err.code });
+    }
+  });
+
+  checkoutApp.post('/refund', async (req, res) => {
+    try {
+      await runRealisticWork(sdks.checkout, {
+        service: 'checkout-service',
+        operation: 'payment.refund_intent',
+        kind: 'CLIENT',
+        medianMs: 28,
+        attributes: { 'payment.provider': 'stripe', 'refund.reason': 'customer_request' },
+      });
+
+      await sdks.checkout.withSpan(
+        'HTTP POST inventory-db/restock',
+        'CLIENT',
+        { 'peer.service': 'inventory-db' },
+        async () => {
+          const r = await fetch('http://localhost:5005/restock', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              ...sdks.checkout.getPropagationHeaders(),
+            },
+            body: JSON.stringify(req.body || {}),
+          });
+          if (!r.ok) {
+            const err = new Error(`inventory-db HTTP ${r.status}`);
+            err.statusCode = r.status;
+            throw err;
+          }
+        }
+      );
+      res.json({ refunded: true });
+    } catch (err) {
+      res.status(err.statusCode || 500).json({ error: err.message, code: err.code });
     }
   });
 
@@ -112,40 +182,63 @@ export function createChaosCluster({
   catalogApp.use(express.json());
   catalogApp.use(sdks.catalog.expressMiddleware());
   catalogApp.get('/items', async (req, res) => {
-    if (chaosState.nPlusOne) {
-      // N+1 Query Storm: 35 sequential DB calls producing staircase Flamegraph
-      const items = [];
-      for (let i = 1; i <= 35; i++) {
-        const row = await sdks.catalog.withSpan(
-          'SELECT product_prices WHERE id = ?',
-          'CLIENT',
-          {
-            'db.system': 'postgresql',
-            'db.operation': 'N_PLUS_ONE_PRICE_LOOKUP',
-            'db.item_index': i,
-            'chaos.fault': 'N_PLUS_ONE_STORM',
-          },
-          async () => {
-            await sleep(jitter(4, 9));
-            return { sku: `SKU-${i}`, price: 19.99 + i };
-          }
-        );
-        items.push(row);
+    try {
+      if (chaosState.nPlusOne) {
+        sdks.catalog.log('WARN', 'N+1 fallback path triggered for product price hydration (35 items)');
+        for (let i = 1; i <= 35; i++) {
+          await runRealisticWork(sdks.catalog, {
+            service: 'catalog-service',
+            operation: 'SELECT product_prices WHERE id = ?',
+            kind: 'CLIENT',
+            medianMs: 6,
+            sigma: 0.3,
+            skipFaultCheck: true,
+            attributes: {
+              'db.system': 'postgresql',
+              'db.operation': 'N_PLUS_ONE_PRICE_LOOKUP',
+              'db.item_index': i,
+              'chaos.fault': 'N_PLUS_ONE_STORM',
+            },
+          });
+        }
+        return res.json({ mode: 'n+1', count: 35 });
       }
-      return res.json({ mode: 'n+1', count: items.length });
+
+      await runRealisticWork(sdks.catalog, {
+        service: 'catalog-service',
+        operation: 'SELECT products WHERE id IN (...)',
+        kind: 'CLIENT',
+        medianMs: 12,
+        attributes: { 'db.system': 'postgresql', 'db.operation': 'BATCH_SELECT' },
+      });
+      return res.json({ mode: 'batched', count: 35 });
+    } catch (err) {
+      return res.status(err.statusCode || 500).json({ error: err.message, code: err.code });
     }
+  });
 
-    await sdks.catalog.withSpan(
-      'SELECT products WHERE id IN (...)',
-      'CLIENT',
-      {
-        'db.system': 'postgresql',
-        'db.operation': 'BATCH_SELECT',
-      },
-      () => sleep(jitter(7, 15))
-    );
-
-    return res.json({ mode: 'batched', count: 35 });
+  catalogApp.get('/search', async (req, res) => {
+    try {
+      await runRealisticWork(sdks.catalog, {
+        service: 'catalog-service',
+        operation: 'redis.get search_cache',
+        kind: 'CLIENT',
+        medianMs: 4,
+        sigma: 0.35,
+        skipFaultCheck: true,
+        attributes: { 'db.system': 'redis', 'db.operation': 'GET', 'cache.hit': false },
+      });
+      await runRealisticWork(sdks.catalog, {
+        service: 'catalog-service',
+        operation: 'SELECT * FROM products WHERE tsv @@ plainto_tsquery($1)',
+        kind: 'CLIENT',
+        medianMs: 20,
+        attributes: { 'db.system': 'postgresql', 'db.operation': 'FULLTEXT_SEARCH' },
+      });
+      res.json({ hits: 18 });
+    } catch (err) {
+      res.status(err.statusCode || 500).json({ error: err.message, code: err.code });
+    }
   });
 
   // 2. auth-service (port 5002)
@@ -153,27 +246,69 @@ export function createChaosCluster({
   authApp.use(express.json());
   authApp.use(sdks.auth.expressMiddleware());
   authApp.post('/verify', async (req, res) => {
-    await sdks.auth.withSpan(
-      'redis.get session_token',
-      'CLIENT',
-      { 'db.system': 'redis', 'db.operation': 'GET' },
-      () => sleep(jitter(2, 6))
-    );
-    await sdks.auth.withSpan(
-      'jwt.verify_rs256',
-      'INTERNAL',
-      { 'auth.scheme': 'Bearer' },
-      () => sleep(jitter(2, 5))
-    );
-    res.json({ authenticated: true, userId: 'usr_demo_42' });
+    try {
+      await runRealisticWork(sdks.auth, {
+        service: 'auth-service',
+        operation: 'redis.get session_token',
+        kind: 'CLIENT',
+        medianMs: 5,
+        attributes: { 'db.system': 'redis', 'db.operation': 'GET' },
+      });
+      await runRealisticWork(sdks.auth, {
+        service: 'auth-service',
+        operation: 'jwt.verify_rs256',
+        kind: 'INTERNAL',
+        medianMs: 3,
+        skipFaultCheck: true,
+        attributes: { 'auth.scheme': 'Bearer' },
+      });
+      res.json({ authenticated: true, userId: 'usr_demo_42' });
+    } catch (err) {
+      res.status(err.statusCode || 504).json({ error: err.message, code: err.code });
+    }
   });
 
-  // 1. api-gateway (port 5001)
+  authApp.get('/session', async (req, res) => {
+    try {
+      await runRealisticWork(sdks.auth, {
+        service: 'auth-service',
+        operation: 'redis.hgetall user_session',
+        kind: 'CLIENT',
+        medianMs: 6,
+        attributes: { 'db.system': 'redis', 'db.operation': 'HGETALL' },
+      });
+      res.json({ active: true, ttlSec: 3600 });
+    } catch (err) {
+      res.status(err.statusCode || 504).json({ error: err.message, code: err.code });
+    }
+  });
+
+  // 1. api-gateway (port 5001) — propagates downstream 5xx/4xx status codes faithfully
   const gatewayApp = express();
   gatewayApp.use(express.json());
   gatewayApp.use(sdks.gateway.expressMiddleware());
 
-  gatewayApp.get('/checkout', async (req, res) => {
+  async function callUpstream(operation, targetService, url, options = {}) {
+    return sdks.gateway.withSpan(operation, 'CLIENT', { 'peer.service': targetService }, async () => {
+      const r = await fetch(url, {
+        ...options,
+        headers: {
+          ...(options.headers || {}),
+          ...sdks.gateway.getPropagationHeaders(),
+        },
+      });
+      if (!r.ok) {
+        const body = await r.json().catch(() => ({}));
+        const err = new Error(body.error || `${targetService} HTTP ${r.status}`);
+        err.statusCode = r.status;
+        err.code = body.code || `HTTP_${r.status}`;
+        throw err;
+      }
+      return r;
+    });
+  }
+
+  async function handleCheckout(req, res) {
     try {
       if (chaosState.cpuStall) {
         await sdks.gateway.withSpan(
@@ -181,6 +316,7 @@ export function createChaosCluster({
           'INTERNAL',
           { 'chaos.fault': 'EVENT_LOOP_STALL' },
           async () => {
+            sdks.gateway.log('WARN', 'Event loop stall detected (>150ms synchronous frame)');
             const end = Date.now() + 180;
             while (Date.now() < end) {
               // Intentional event-loop CPU stall
@@ -189,47 +325,72 @@ export function createChaosCluster({
         );
       }
 
-      // Parallel auth + catalog fan-out
       await Promise.all([
-        sdks.gateway.withSpan('HTTP POST auth-service/verify', 'CLIENT', { 'peer.service': 'auth-service' }, async () => {
-          const r = await fetch('http://localhost:5002/verify', {
-            method: 'POST',
-            headers: { ...sdks.gateway.getPropagationHeaders() },
-          });
-          if (!r.ok) throw new Error(`auth HTTP ${r.status}`);
+        callUpstream('HTTP POST auth-service/verify', 'auth-service', 'http://localhost:5002/verify', {
+          method: 'POST',
         }),
-        sdks.gateway.withSpan('HTTP GET catalog-service/items', 'CLIENT', { 'peer.service': 'catalog-service' }, async () => {
-          const r = await fetch('http://localhost:5003/items', {
-            headers: { ...sdks.gateway.getPropagationHeaders() },
-          });
-          if (!r.ok) throw new Error(`catalog HTTP ${r.status}`);
-        }),
+        callUpstream('HTTP GET catalog-service/items', 'catalog-service', 'http://localhost:5003/items'),
       ]);
 
-      // Sequential checkout -> inventory-db + payment
-      const checkoutStatus = await sdks.gateway.withSpan(
+      await callUpstream(
         'HTTP POST checkout-service/process',
-        'CLIENT',
-        { 'peer.service': 'checkout-service' },
-        async () => {
-          const r = await fetch('http://localhost:5004/process', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              ...sdks.gateway.getPropagationHeaders(),
-            },
-            body: JSON.stringify({ orderId: `ord-${Date.now()}` }),
-          });
-          return r.status;
+        'checkout-service',
+        'http://localhost:5004/process',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ orderId: `ord-${Date.now()}` }),
         }
       );
 
-      if (checkoutStatus >= 500) {
-        return res.status(503).json({ ok: false, upstreamStatus: checkoutStatus });
-      }
+      // Slight organic gateway serialization variance
+      await sleep(sampleLatencyMs(3, 0.35, 0.005));
       return res.json({ ok: true });
     } catch (err) {
-      return res.status(500).json({ error: err.message });
+      return res.status(err.statusCode || 500).json({ error: err.message, code: err.code });
+    }
+  }
+
+  gatewayApp.post('/checkout', handleCheckout);
+  gatewayApp.get('/checkout', handleCheckout);
+
+  gatewayApp.get('/catalog/search', async (req, res) => {
+    try {
+      await callUpstream('HTTP GET auth-service/session', 'auth-service', 'http://localhost:5002/session');
+      await callUpstream('HTTP GET catalog-service/search', 'catalog-service', 'http://localhost:5003/search');
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(err.statusCode || 500).json({ error: err.message, code: err.code });
+    }
+  });
+
+  gatewayApp.post('/orders/refund', async (req, res) => {
+    try {
+      await callUpstream('HTTP POST auth-service/verify', 'auth-service', 'http://localhost:5002/verify', {
+        method: 'POST',
+      });
+      await callUpstream(
+        'HTTP POST checkout-service/refund',
+        'checkout-service',
+        'http://localhost:5004/refund',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ orderId: `ord-rf-${Date.now()}` }),
+        }
+      );
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(err.statusCode || 500).json({ error: err.message, code: err.code });
+    }
+  });
+
+  gatewayApp.get('/users/session', async (req, res) => {
+    try {
+      await callUpstream('HTTP GET auth-service/session', 'auth-service', 'http://localhost:5002/session');
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(err.statusCode || 500).json({ error: err.message, code: err.code });
     }
   });
 

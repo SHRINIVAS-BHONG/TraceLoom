@@ -194,7 +194,8 @@ export class TailSampler {
           serviceSpanCounts[svc] = (serviceSpanCounts[svc] || 0) + 1;
           if (s.attributes?.['db.operation']) commonAttrs['db.operation'] = s.attributes['db.operation'];
           if (s.attributes?.['chaos.fault']) commonAttrs['chaos.fault'] = s.attributes['chaos.fault'];
-          if (s.attributes?.['http.status_code'] >= 500) {
+          if (s.attributes?.['error.code']) commonAttrs['error.code'] = s.attributes['error.code'];
+          if (s.attributes?.['http.status_code'] >= 400) {
             commonAttrs['http.status_code'] = s.attributes['http.status_code'];
           }
         }

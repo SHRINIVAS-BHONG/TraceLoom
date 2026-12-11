@@ -317,7 +317,10 @@ export default function LatencyHeatmap() {
                 key={attr.label}
                 className="px-1.5 py-0.5 rounded border border-[#22252e] bg-[#0c0d10] font-mono text-[#d8dee9]"
               >
-                <span className="text-[#3b82f6]">{attr.pct}%</span> {attr.label}
+                {attr.label}{' '}
+                <span className="text-[#3b82f6]">
+                  · {Math.round(attr.selectedPct)}% vs {attr.baselinePct}% base
+                </span>
               </span>
             ))}
           </div>

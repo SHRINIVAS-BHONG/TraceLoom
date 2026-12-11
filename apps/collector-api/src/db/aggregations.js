@@ -1,13 +1,52 @@
 /**
+ * Unified filter builder shared identically across KPI overview, SLO stats,
+ * Latency Heatmap, and Trace Table search so active filters never diverge.
+ */
+export function buildSummaryMatch({
+  windowMinutes = 15,
+  service = 'ALL',
+  status = 'ALL',
+  minDurationUs = null,
+  maxDurationUs = null,
+  startMs = null,
+  endMs = null,
+} = {}) {
+  const since = startMs
+    ? new Date(Number(startMs))
+    : new Date(Date.now() - Math.max(1, Number(windowMinutes)) * 60_000);
+
+  const match = {
+    startTime: { $gte: since },
+  };
+  if (endMs) {
+    match.startTime.$lte = new Date(Number(endMs));
+  }
+  if (service && service !== 'ALL') {
+    match.services = service;
+  }
+  if (status === 'ERROR') {
+    match.hasError = true;
+  } else if (status === 'OK') {
+    match.hasError = false;
+  }
+  if (minDurationUs !== null && minDurationUs !== '' || maxDurationUs !== null && maxDurationUs !== '') {
+    match.durationUs = {};
+    if (minDurationUs !== null && minDurationUs !== '') match.durationUs.$gte = Number(minDurationUs);
+    if (maxDurationUs !== null && maxDurationUs !== '') match.durationUs.$lte = Number(maxDurationUs);
+  }
+  return { match, since };
+}
+
+/**
  * MongoDB 7+ native $percentile (t-digest) SLO aggregation per service.
  */
-export async function getServiceSLOStats(db, windowMinutes = 15) {
-  const since = new Date(Date.now() - windowMinutes * 60_000);
+export async function getServiceSLOStats(db, filters = {}) {
+  const { match } = buildSummaryMatch(filters);
 
   return db
     .collection('trace_summaries')
     .aggregate([
-      { $match: { startTime: { $gte: since } } },
+      { $match: match },
       {
         $group: {
           _id: '$rootService',
@@ -43,13 +82,9 @@ export async function getServiceSLOStats(db, windowMinutes = 15) {
 /**
  * Global overview KPIs + 15-bucket time-series sparkline using $percentile.
  */
-export async function getOverviewKPIs(db, windowMinutes = 15, service = null) {
-  const nowMs = Date.now();
-  const since = new Date(nowMs - windowMinutes * 60_000);
-  const match = { startTime: { $gte: since } };
-  if (service && service !== 'ALL') {
-    match.services = service;
-  }
+export async function getOverviewKPIs(db, filters = {}) {
+  const windowMinutes = Math.max(1, Number(filters.windowMinutes || 15));
+  const { match, since } = buildSummaryMatch(filters);
 
   const [summary] = await db
     .collection('trace_summaries')
@@ -155,21 +190,31 @@ export async function getOverviewKPIs(db, windowMinutes = 15, service = null) {
 
 /**
  * Aggregates (timeBucket, latencyBucket) density counts for the brush-selectable
- * Canvas Latency Heatmap with auto-framed Y-axis capped at max(SLO * 1.25, maxObserved * 1.2).
+ * Canvas Latency Heatmap using the exact same filter predicate as KPIs & Trace Table.
  */
 export async function getLatencyHeatmap(
   db,
-  { windowMinutes = 15, service = null, timeBuckets = 48, latencyBuckets = 24 } = {}
+  {
+    windowMinutes = 15,
+    service = 'ALL',
+    status = 'ALL',
+    minDurationUs = null,
+    maxDurationUs = null,
+    timeBuckets = 48,
+    latencyBuckets = 24,
+  } = {}
 ) {
   const nowMs = Date.now();
-  const startMs = nowMs - windowMinutes * 60_000;
-  const since = new Date(startMs);
+  const startMs = nowMs - Math.max(1, Number(windowMinutes)) * 60_000;
   const bucketWidthMs = Math.max(500, (nowMs - startMs) / timeBuckets);
 
-  const match = { startTime: { $gte: since } };
-  if (service && service !== 'ALL') {
-    match.services = service;
-  }
+  const { match } = buildSummaryMatch({
+    windowMinutes,
+    service,
+    status,
+    minDurationUs,
+    maxDurationUs,
+  });
 
   const [bounds] = await db
     .collection('trace_summaries')
@@ -181,7 +226,7 @@ export async function getLatencyHeatmap(
 
   const maxObservedMs = (bounds?.maxDurationUs || 0) / 1000;
   const sloMs = 400;
-  const rawCap = Math.max(sloMs * 1.25, maxObservedMs * 1.2); // >= 500ms
+  const rawCap = Math.max(sloMs * 1.25, maxObservedMs * 1.2);
   const maxMs = Math.min(5000, Math.ceil(rawCap / 100) * 100);
   const minMs = 0;
 
@@ -268,14 +313,26 @@ export async function getLatencyHeatmap(
   };
 }
 
+function extractCandidateDimensions(t) {
+  const dims = [];
+  const attrs = t.attributes || {};
+  for (const [k, v] of Object.entries(attrs)) {
+    dims.push(`${k} = ${v}`);
+  }
+  if (t.rootService) dims.push(`rootService = ${t.rootService}`);
+  if (t.rootOperation) dims.push(`rootOperation = ${t.rootOperation}`);
+  if (t.httpStatus && t.httpStatus >= 400) dims.push(`http.status = ${t.httpStatus}`);
+  return dims;
+}
+
 /**
- * Searches trace summaries with optional brush box bounds + computes Common Attribute
- * Outlier Breakdown for selected traces.
+ * Searches trace summaries with shared match filter + cursor pagination +
+ * statistical BubbleUp attribute lift breakdown (selectedPct - baselinePct >= 15).
  */
 export async function searchTraces(
   db,
   {
-    service = null,
+    service = 'ALL',
     status = 'ALL',
     minDurationUs = null,
     maxDurationUs = null,
@@ -283,62 +340,71 @@ export async function searchTraces(
     endMs = null,
     windowMinutes = 15,
     cursor = null,
-    limit = 120,
+    limit = 150,
   } = {}
 ) {
-  const query = {};
-  const since = startMs ? new Date(Number(startMs)) : new Date(Date.now() - windowMinutes * 60_000);
-  query.startTime = { $gte: since };
-  if (endMs) {
-    query.startTime.$lte = new Date(Number(endMs));
-  }
-  if (service && service !== 'ALL') {
-    query.services = service;
-  }
-  if (status === 'ERROR') {
-    query.hasError = true;
-  } else if (status === 'OK') {
-    query.hasError = false;
-  }
-  if (minDurationUs !== null || maxDurationUs !== null) {
-    query.durationUs = {};
-    if (minDurationUs !== null) query.durationUs.$gte = Number(minDurationUs);
-    if (maxDurationUs !== null) query.durationUs.$lte = Number(maxDurationUs);
-  }
+  const { match } = buildSummaryMatch({
+    windowMinutes,
+    service,
+    status,
+    minDurationUs,
+    maxDurationUs,
+    startMs,
+    endMs,
+  });
+
   if (cursor) {
-    query.startUs = { $lt: Number(cursor) };
+    match.startUs = { $lt: Number(cursor) };
   }
 
   const traces = await db
     .collection('trace_summaries')
-    .find(query)
+    .find(match)
     .sort({ startTime: -1 })
     .limit(Math.min(500, Number(limit)))
     .toArray();
 
-  // Compute common attribute breakdown across matched traces (for drag-to-isolate insight)
-  const attrCounts = new Map();
-  for (const t of traces) {
-    const attrs = t.attributes || {};
-    for (const [k, v] of Object.entries(attrs)) {
-      const pair = `${k} = ${v}`;
-      attrCounts.set(pair, (attrCounts.get(pair) || 0) + 1);
-    }
-    if (t.rootService) {
-      const sPair = `rootService = ${t.rootService}`;
-      attrCounts.set(sPair, (attrCounts.get(sPair) || 0) + 1);
-    }
-  }
+  // Compute statistical BubbleUp lift only when a brush/duration subset is isolated
+  let attributeBreakdown = [];
+  const isBrushed = Boolean(startMs || endMs || minDurationUs !== null || maxDurationUs !== null);
 
-  const total = traces.length || 1;
-  const attributeBreakdown = Array.from(attrCounts.entries())
-    .map(([label, count]) => ({
-      label,
-      count,
-      pct: Math.round((count / total) * 100),
-    }))
-    .sort((a, b) => b.count - a.count)
-    .slice(0, 5);
+  if (isBrushed && traces.length > 0) {
+    const { match: windowMatch } = buildSummaryMatch({ windowMinutes, service, status });
+    const baselineSample = await db
+      .collection('trace_summaries')
+      .find(windowMatch, { projection: { attributes: 1, rootService: 1, rootOperation: 1, httpStatus: 1 } })
+      .sort({ startTime: -1 })
+      .limit(600)
+      .toArray();
+
+    const selCounts = new Map();
+    for (const t of traces) {
+      for (const dim of extractCandidateDimensions(t)) {
+        selCounts.set(dim, (selCounts.get(dim) || 0) + 1);
+      }
+    }
+
+    const baseCounts = new Map();
+    for (const b of baselineSample) {
+      for (const dim of extractCandidateDimensions(b)) {
+        baseCounts.set(dim, (baseCounts.get(dim) || 0) + 1);
+      }
+    }
+
+    const selTotal = Math.max(1, traces.length);
+    const baseTotal = Math.max(1, baselineSample.length);
+
+    attributeBreakdown = Array.from(selCounts.entries())
+      .map(([label, count]) => {
+        const selectedPct = Number(((count / selTotal) * 100).toFixed(1));
+        const baselinePct = Number((((baseCounts.get(label) || 0) / baseTotal) * 100).toFixed(1));
+        const lift = Number((selectedPct - baselinePct).toFixed(1));
+        return { label, count, selectedPct, baselinePct, lift };
+      })
+      .filter((item) => item.lift >= 15)
+      .sort((a, b) => b.lift - a.lift)
+      .slice(0, 5);
+  }
 
   const nextCursor = traces.length > 0 ? traces[traces.length - 1].startUs : null;
 
@@ -347,4 +413,28 @@ export async function searchTraces(
     nextCursor,
     attributeBreakdown,
   };
+}
+
+/**
+ * Queries correlated structured logs (`span_logs`) for the Error Logs view.
+ */
+export async function searchSpanLogs(
+  db,
+  { level = 'ERROR', service = 'ALL', windowMinutes = 60, limit = 150 } = {}
+) {
+  const since = new Date(Date.now() - Math.max(1, Number(windowMinutes)) * 60_000);
+  const query = { timestamp: { $gte: since } };
+  if (level && level !== 'ALL') {
+    query.level = level.toUpperCase();
+  }
+  if (service && service !== 'ALL') {
+    query.serviceName = service;
+  }
+
+  return db
+    .collection('span_logs')
+    .find(query)
+    .sort({ timestamp: -1 })
+    .limit(Math.min(300, Number(limit)))
+    .toArray();
 }

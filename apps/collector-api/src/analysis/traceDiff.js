@@ -1,4 +1,5 @@
 import { buildCausalTree } from './criticalPath.js';
+import { computeChildrenUnionUs } from './flamegraphPack.js';
 
 function groupByNormalizedKey(rawSpans) {
   const tree = buildCausalTree(rawSpans);
@@ -6,6 +7,9 @@ function groupByNormalizedKey(rawSpans) {
 
   for (const node of tree.byId.values()) {
     const key = `${node.serviceName}::${node.operationName}::${node.depth}`;
+    const childWaitUs = computeChildrenUnionUs(node.children, node.startUs, node.endUs);
+    const selfTimeUs = Math.max(0, node.durationUs - childWaitUs);
+
     let g = groups.get(key);
     if (!g) {
       g = {
@@ -15,26 +19,30 @@ function groupByNormalizedKey(rawSpans) {
         depth: node.depth,
         count: 0,
         totalDurationUs: 0,
+        totalSelfTimeUs: 0,
         avgDurationUs: 0,
+        avgSelfTimeUs: 0,
         errorCount: 0,
       };
       groups.set(key, g);
     }
     g.count += 1;
     g.totalDurationUs += node.durationUs;
+    g.totalSelfTimeUs += selfTimeUs;
     if (node.statusCode === 'ERROR') g.errorCount += 1;
   }
 
   for (const g of groups.values()) {
     g.avgDurationUs = Math.round(g.totalDurationUs / Math.max(1, g.count));
+    g.avgSelfTimeUs = Math.round(g.totalSelfTimeUs / Math.max(1, g.count));
   }
   return groups;
 }
 
 /**
  * Aligns matching (serviceName, operationName, depth) span groups between a
- * baseline P50 trace and a slow P99 target trace, classifying duration regressions
- * and N+1 call-count explosions.
+ * baseline P50 trace and a slow P99 target trace, computing both Total-Time and
+ * Self-Time deltas so leaf DB/RPC bottlenecks rank #1 instead of parent wrappers.
  */
 export function computeTraceDiff(baselineSpans = [], targetSpans = []) {
   const baseGroups = groupByNormalizedKey(baselineSpans);
@@ -50,7 +58,9 @@ export function computeTraceDiff(baselineSpans = [], targetSpans = []) {
       depth: targetGroups.get(key).depth,
       count: 0,
       totalDurationUs: 0,
+      totalSelfTimeUs: 0,
       avgDurationUs: 0,
+      avgSelfTimeUs: 0,
       errorCount: 0,
     };
     const target = targetGroups.get(key) || {
@@ -60,14 +70,18 @@ export function computeTraceDiff(baselineSpans = [], targetSpans = []) {
       depth: base.depth,
       count: 0,
       totalDurationUs: 0,
+      totalSelfTimeUs: 0,
       avgDurationUs: 0,
+      avgSelfTimeUs: 0,
       errorCount: 0,
     };
 
     const deltaTotalUs = target.totalDurationUs - base.totalDurationUs;
+    const deltaSelfUs = target.totalSelfTimeUs - base.totalSelfTimeUs;
     const deltaAvgUs = target.avgDurationUs - base.avgDurationUs;
     const countDelta = target.count - base.count;
-    const callMultiplier = base.count > 0 ? Number((target.count / base.count).toFixed(1)) : target.count;
+    const callMultiplier =
+      base.count > 0 ? Number((target.count / base.count).toFixed(1)) : target.count;
     const deltaPct =
       base.totalDurationUs > 0
         ? Number(((deltaTotalUs / base.totalDurationUs) * 100).toFixed(1))
@@ -78,7 +92,9 @@ export function computeTraceDiff(baselineSpans = [], targetSpans = []) {
     let classification = 'UNCHANGED';
     if (target.count >= 5 && (base.count === 0 || target.count >= base.count * 3)) {
       classification = 'NEW_N_PLUS_1';
-    } else if (deltaTotalUs > 5000 && deltaPct >= 20) {
+    } else if (base.count === 0 && target.count > 0) {
+      classification = 'NEW';
+    } else if (deltaSelfUs > 3000 || (deltaTotalUs > 5000 && deltaPct >= 20)) {
       classification = 'REGRESSED';
     } else if (deltaTotalUs < -5000 && deltaPct <= -20) {
       classification = 'IMPROVED';
@@ -95,9 +111,12 @@ export function computeTraceDiff(baselineSpans = [], targetSpans = []) {
       callMultiplier,
       baselineTotalUs: base.totalDurationUs,
       targetTotalUs: target.totalDurationUs,
+      baselineSelfUs: base.totalSelfTimeUs,
+      targetSelfUs: target.totalSelfTimeUs,
       baselineAvgUs: base.avgDurationUs,
       targetAvgUs: target.avgDurationUs,
       deltaTotalUs,
+      deltaSelfUs,
       deltaAvgUs,
       deltaPct,
       classification,
@@ -105,11 +124,12 @@ export function computeTraceDiff(baselineSpans = [], targetSpans = []) {
     });
   }
 
-  diffs.sort((a, b) => Math.abs(b.deltaTotalUs) - Math.abs(a.deltaTotalUs));
+  // Rank primarily by Self-Time regression magnitude so true leaf bottlenecks surface first
+  diffs.sort((a, b) => Math.abs(b.deltaSelfUs) - Math.abs(a.deltaSelfUs));
 
   const durationRegressions = diffs
-    .filter((d) => d.deltaTotalUs > 0 && d.classification !== 'NEW_N_PLUS_1')
-    .sort((a, b) => b.deltaTotalUs - a.deltaTotalUs)
+    .filter((d) => d.deltaSelfUs > 0 && d.classification !== 'NEW_N_PLUS_1')
+    .sort((a, b) => b.deltaSelfUs - a.deltaSelfUs)
     .slice(0, 3);
 
   const callCountRegressions = diffs
@@ -118,11 +138,10 @@ export function computeTraceDiff(baselineSpans = [], targetSpans = []) {
     .slice(0, 3);
 
   const topCulprits = [...diffs]
-    .filter((d) => d.deltaTotalUs > 0)
-    .sort((a, b) => b.deltaTotalUs - a.deltaTotalUs)
+    .filter((d) => d.deltaSelfUs > 0 || d.deltaTotalUs > 0)
+    .sort((a, b) => b.deltaSelfUs - a.deltaSelfUs)
     .slice(0, 3);
 
-  // Per-key lookup map for coloring the diverging heatmap Flamegraph
   const diffByKey = {};
   for (const d of diffs) {
     diffByKey[d.key] = d;

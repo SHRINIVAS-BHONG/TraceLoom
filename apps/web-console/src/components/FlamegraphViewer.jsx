@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowLeft, Crosshair, GitCompare, RotateCcw } from 'lucide-react';
 import { useTelemetryStore } from '../store/useTelemetryStore.js';
 import {
@@ -12,18 +12,21 @@ import { findSpanAtPoint } from '../canvas/hitTest.js';
 import SpanInspectorDrawer from './SpanInspectorDrawer.jsx';
 
 const SHARE_COLORS = {
-  'api-gateway': 'bg-[#3b82f6]',
+  'api-gateway': 'bg-[#2563eb]',
   'auth-service': 'bg-[#6366f1]',
   'catalog-service': 'bg-[#0d9488]',
-  'checkout-service': 'bg-[#64748b]',
+  'checkout-service': 'bg-[#d97706]',
   'inventory-db': 'bg-[#8b5cf6]',
 };
 
-export default function FlamegraphViewer({ diffByKey = null, overrideTraceDetail = null }) {
+export default function FlamegraphViewer({
+  diffByKey = null,
+  diffMetricKey = 'deltaSelfUs',
+  overrideTraceDetail = null,
+}) {
   const {
     traceDetail: storeTraceDetail,
     traces,
-    activeTraceId,
     inspectTrace,
     criticalPathMode,
     toggleCriticalPath,
@@ -37,6 +40,15 @@ export default function FlamegraphViewer({ diffByKey = null, overrideTraceDetail
   const flamegraph = detail?.flamegraph;
   const criticalPath = detail?.criticalPath;
   const summary = detail?.summary;
+
+  // Ensure the currently loaded trace is always present and strictly synced in the dropdown
+  const dropdownTraces = useMemo(() => {
+    const base = (traces || []).slice(0, 25);
+    if (summary && !base.some((t) => t.traceId === summary.traceId)) {
+      return [summary, ...base];
+    }
+    return base;
+  }, [traces, summary]);
 
   const canvasRef = useRef(null);
   const minimapRef = useRef(null);
@@ -60,9 +72,10 @@ export default function FlamegraphViewer({ diffByKey = null, overrideTraceDetail
         selectedSpanId: selectedSpan?.spanId || null,
         hoveredSpanId: hoveredSpanRef.current?.spanId || null,
         diffByKey,
+        diffMetricKey,
       });
     });
-  }, [flamegraph, criticalPathMode, selectedSpan?.spanId, diffByKey]);
+  }, [flamegraph, criticalPathMode, selectedSpan?.spanId, diffByKey, diffMetricKey]);
 
   useEffect(() => {
     if (!flamegraph) return;
@@ -77,7 +90,7 @@ export default function FlamegraphViewer({ diffByKey = null, overrideTraceDetail
 
   useEffect(() => {
     scheduleDraw();
-  }, [criticalPathMode, selectedSpan?.spanId, diffByKey, scheduleDraw]);
+  }, [criticalPathMode, selectedSpan?.spanId, diffByKey, diffMetricKey, scheduleDraw]);
 
   useEffect(() => {
     const onKeyDown = (e) => {
@@ -304,21 +317,21 @@ export default function FlamegraphViewer({ diffByKey = null, overrideTraceDetail
                 </span>
               </div>
               <div className="text-[11px] font-mono text-[#8b93a5]">
-                {formatUs(flamegraph.totalDurationUs)} · {flamegraph.spanCount} spans · depth {flamegraph.maxDepth + 1}
+                {formatUs(flamegraph.totalDurationUs)} · {flamegraph.spanCount} spans · {flamegraph.maxDepth + 1} lanes
               </div>
             </div>
           </div>
 
           <div className="flex items-center gap-2">
-            {traces?.length > 0 && (
+            {dropdownTraces.length > 0 && (
               <select
-                value={activeTraceId || summary?.traceId || ''}
+                value={summary?.traceId || ''}
                 onChange={(e) => inspectTrace(e.target.value)}
-                className="h-7 max-w-[200px] rounded border border-[#22252e] bg-[#0c0d10] px-2 font-mono text-[11px] text-[#d8dee9] focus:outline-none"
+                className="h-7 max-w-[215px] rounded border border-[#22252e] bg-[#0c0d10] px-2 font-mono text-[11px] text-[#d8dee9] focus:outline-none"
               >
-                {traces.slice(0, 25).map((t) => (
+                {dropdownTraces.map((t) => (
                   <option key={t.traceId} value={t.traceId}>
-                    {t.traceId.slice(0, 8)} · {(t.durationUs / 1000).toFixed(1)}ms {t.hasError ? '(ERR)' : ''}
+                    {t.traceId.slice(0, 8)} · {(t.durationUs / 1000).toFixed(2)}ms {t.hasError ? '(ERR)' : ''}
                   </option>
                 ))}
               </select>
@@ -397,7 +410,7 @@ export default function FlamegraphViewer({ diffByKey = null, overrideTraceDetail
         />
       </div>
 
-      {/* Main 60fps Canvas Flamegraph + Span Inspector Drawer */}
+      {/* Main 60fps Canvas Flamegraph + Docked 360px Span Inspector */}
       <div className="flex-1 min-h-0 flex overflow-hidden">
         <div className="flex-1 relative min-w-0 bg-[#0c0d10]">
           <canvas
@@ -422,7 +435,9 @@ export default function FlamegraphViewer({ diffByKey = null, overrideTraceDetail
 
         <SpanInspectorDrawer
           span={selectedSpan}
-          traceMinStartUs={flamegraph.minStartUs}
+          flamegraph={flamegraph}
+          traceId={summary?.traceId}
+          logsBySpanId={detail?.logsBySpanId || {}}
           onClose={() => setSelectedSpan(null)}
         />
       </div>

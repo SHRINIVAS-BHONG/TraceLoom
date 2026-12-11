@@ -1,10 +1,11 @@
 import React, { useEffect, useState } from 'react';
 import { io } from 'socket.io-client';
-import { Activity, Flame, GitCompare, Search, Terminal } from 'lucide-react';
+import { Activity, Flame, GitCompare, ScrollText, Search, Terminal } from 'lucide-react';
 import { useTelemetryStore } from './store/useTelemetryStore.js';
 import LatencyHeatmap from './components/LatencyHeatmap.jsx';
 import FlamegraphViewer from './components/FlamegraphViewer.jsx';
 import TraceDiffView from './components/TraceDiffView.jsx';
+import ErrorLogsView from './components/ErrorLogsView.jsx';
 import ChaosHealthBar from './components/ChaosHealthBar.jsx';
 
 const WINDOWS = [
@@ -15,10 +16,10 @@ const WINDOWS = [
 ];
 
 const QUICK_PRESETS = [
-  'service:ALL status:all',
-  'service:checkout-service status:all',
-  'service:inventory-db status:all duration:>50ms',
-  'service:ALL status:error',
+  'service:checkout-service',
+  'service:inventory-db duration:>50ms',
+  'status:error',
+  'duration:>200ms status:all',
 ];
 
 export default function App() {
@@ -99,6 +100,7 @@ export default function App() {
             { id: 'heatmap', icon: Activity, label: 'Latency Heatmap & SLOs' },
             { id: 'flamegraph', icon: Flame, label: 'Trace Flamegraph Profiler' },
             { id: 'diff', icon: GitCompare, label: 'P50 vs P99 Trace Diff' },
+            { id: 'logs', icon: ScrollText, label: 'Correlated Error Logs' },
           ].map((nav) => {
             const Icon = nav.icon;
             const active = activeScreen === nav.id;
@@ -167,12 +169,25 @@ export default function App() {
                 onChange={(e) => setDraftQuery(e.target.value)}
                 onFocus={() => setShowPresets(true)}
                 onBlur={() => setTimeout(() => setShowPresets(false), 160)}
-                placeholder="service:checkout-service status:all duration:>50ms"
+                placeholder="Filter traces · e.g. service:checkout-service duration:>200ms status:error"
                 className="w-full h-7 rounded border border-[#22252e] bg-[#0c0d10] pl-8 pr-14 font-mono text-[11px] text-[#e4e7ec] placeholder-[#4b5563] focus:outline-none focus:border-[#3b82f6]"
               />
-              <span className="absolute right-2 text-[10px] font-mono text-[#6b7280] pointer-events-none">
-                Enter
-              </span>
+              {draftQuery ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDraftQuery('');
+                    applySearchQuery('');
+                  }}
+                  className="absolute right-2 text-[10px] font-mono text-[#8b93a5] hover:text-[#eceff4]"
+                >
+                  Clear
+                </button>
+              ) : (
+                <span className="absolute right-2 text-[10px] font-mono text-[#4b5563] pointer-events-none">
+                  Enter
+                </span>
+              )}
             </form>
 
             {showPresets && (
@@ -240,6 +255,7 @@ export default function App() {
           {activeScreen === 'heatmap' && <LatencyHeatmap />}
           {activeScreen === 'flamegraph' && <FlamegraphViewer />}
           {activeScreen === 'diff' && <TraceDiffView />}
+          {activeScreen === 'logs' && <ErrorLogsView />}
         </main>
 
         {/* E. Quiet, Authentic Status Footer (28px) */}

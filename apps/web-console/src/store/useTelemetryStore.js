@@ -37,22 +37,24 @@ export function parseFilterTokens(query) {
 }
 
 export const useTelemetryStore = create((set, get) => ({
-  activeScreen: 'heatmap', // 'heatmap' | 'flamegraph' | 'diff'
+  activeScreen: 'heatmap', // 'heatmap' | 'flamegraph' | 'diff' | 'logs'
   environment: 'prod',
   windowMinutes: 15,
   liveStreaming: true,
-  searchQuery: 'service:ALL status:all',
+  searchQuery: '',
   serviceFilter: 'ALL',
   statusFilter: 'ALL',
   minDurationMs: null,
   maxDurationMs: null,
-  brushBox: null, // { startMs, endMs, minMs, maxMs }
+  brushBox: null,
 
   kpis: null,
   serviceSLOs: [],
   heatmap: null,
   traces: [],
   attributeBreakdown: [],
+  errorLogs: [],
+  logLevelFilter: 'ERROR',
 
   activeTraceId: null,
   traceDetail: null,
@@ -97,8 +99,11 @@ export const useTelemetryStore = create((set, get) => ({
         const slowest = [...pool].sort((a, b) => (b.durationUs || 0) - (a.durationUs || 0))[0];
         if (slowest) state.compareWithP50(slowest.traceId);
       }
+    } else if (screen === 'logs') {
+      state.fetchLogs();
     }
   },
+
   setEnvironment: (environment) => set({ environment }),
   toggleLiveStreaming: () => set((s) => ({ liveStreaming: !s.liveStreaming })),
 
@@ -119,6 +124,11 @@ export const useTelemetryStore = create((set, get) => ({
     get().refreshDashboard();
   },
 
+  setLogLevelFilter: (logLevelFilter) => {
+    set({ logLevelFilter });
+    get().fetchLogs();
+  },
+
   setBrushBox: (brushBox) => {
     set({ brushBox });
     get().fetchTraces();
@@ -133,11 +143,26 @@ export const useTelemetryStore = create((set, get) => ({
   setChaosDrawerOpen: (open) => set({ chaosDrawerOpen: open }),
 
   refreshDashboard: async () => {
-    const { windowMinutes, serviceFilter } = get();
+    const {
+      windowMinutes,
+      serviceFilter,
+      statusFilter,
+      minDurationMs,
+      maxDurationMs,
+    } = get();
+
+    const params = new URLSearchParams({
+      windowMinutes: String(windowMinutes),
+      service: serviceFilter,
+      status: statusFilter,
+    });
+    if (minDurationMs !== null) params.set('minDurationUs', String(Math.floor(minDurationMs * 1000)));
+    if (maxDurationMs !== null) params.set('maxDurationUs', String(Math.ceil(maxDurationMs * 1000)));
+
     try {
       const [overview, heatmap] = await Promise.all([
-        apiGet(`/metrics/overview?windowMinutes=${windowMinutes}&service=${serviceFilter}`),
-        apiGet(`/metrics/heatmap?windowMinutes=${windowMinutes}&service=${serviceFilter}`),
+        apiGet(`/metrics/overview?${params.toString()}`),
+        apiGet(`/metrics/heatmap?${params.toString()}`),
       ]);
       set({
         kpis: overview.kpis,
@@ -145,6 +170,9 @@ export const useTelemetryStore = create((set, get) => ({
         heatmap,
       });
       await get().fetchTraces();
+      if (get().activeScreen === 'logs') {
+        await get().fetchLogs();
+      }
     } catch (err) {
       console.error('[Store] refreshDashboard error:', err.message);
     }
@@ -188,11 +216,64 @@ export const useTelemetryStore = create((set, get) => ({
     }
   },
 
-  inspectTrace: async (traceId) => {
+  fetchLogs: async () => {
+    const { logLevelFilter, serviceFilter, windowMinutes } = get();
+    try {
+      const params = new URLSearchParams({
+        level: logLevelFilter,
+        service: serviceFilter,
+        windowMinutes: String(Math.max(15, windowMinutes)),
+        limit: '150',
+      });
+      const res = await apiGet(`/logs?${params.toString()}`);
+      set({ errorLogs: res.logs || [] });
+    } catch (err) {
+      console.error('[Store] fetchLogs error:', err.message);
+    }
+  },
+
+  inspectTrace: async (traceId, targetSpanId = null) => {
     set({ activeTraceId: traceId, activeScreen: 'flamegraph', selectedSpan: null });
     try {
       const detail = await apiGet(`/traces/${traceId}`);
-      set({ traceDetail: detail });
+      const rows = detail?.flamegraph?.rows || [];
+      let picked = null;
+
+      if (targetSpanId) {
+        for (const row of rows) {
+          const found = row.find((s) => s.spanId === targetSpanId);
+          if (found) {
+            picked = found;
+            break;
+          }
+        }
+      }
+
+      if (!picked) {
+        // Prefer span with error log, otherwise slowest critical-path leaf span
+        for (let r = rows.length - 1; r >= 0; r--) {
+          for (const s of rows[r]) {
+            if (s.hasErrorLog) {
+              picked = s;
+              break;
+            }
+          }
+          if (picked) break;
+        }
+      }
+
+      if (!picked) {
+        for (let r = rows.length - 1; r >= 0; r--) {
+          for (const s of rows[r]) {
+            if (s.isCritical && (!picked || s.selfTimeUs > picked.selfTimeUs)) {
+              picked = s;
+            }
+          }
+        }
+      }
+
+      if (!picked && rows[0]?.[0]) picked = rows[0][0];
+      set({ traceDetail: detail, selectedSpan: picked });
     } catch (err) {
       console.error('[Store] inspectTrace error:', err.message);
     }

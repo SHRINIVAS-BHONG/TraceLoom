@@ -68,6 +68,11 @@ export async function connectAndInitCollections() {
     db
       .collection('incidents')
       .createIndex({ createdAt: 1 }, { expireAfterSeconds: SEVEN_DAYS_SEC }),
+    db.collection('span_logs').createIndex({ traceId: 1, timestamp: 1 }),
+    db.collection('span_logs').createIndex({ level: 1, serviceName: 1, timestamp: -1 }),
+    db
+      .collection('span_logs')
+      .createIndex({ timestamp: 1 }, { expireAfterSeconds: SEVEN_DAYS_SEC }),
   ]);
 
   console.log(`[DB] Initialized TraceLoom collections (${mongoMode})`);
