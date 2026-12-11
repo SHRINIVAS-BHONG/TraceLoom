@@ -1,0 +1,22 @@
+{
+  "name": "traceloom",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Distributed APM, microsecond Latency Profiler, and OpenTelemetry-compatible Observability Console on the MERN stack",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "dev": "concurrently -n COLLECTOR,CHAOS,CONSOLE -c cyan,yellow,magenta \"npm --workspace=apps/collector-api run dev\" \"npm --workspace=apps/chaos-cluster run dev\" \"npm --workspace=apps/web-console run dev\"",
+    "dev:collector": "npm --workspace=apps/collector-api run dev",
+    "dev:chaos": "npm --workspace=apps/chaos-cluster run dev",
+    "dev:web": "npm --workspace=apps/web-console run dev",
+    "build": "npm --workspace=apps/web-console run build",
+    "test": "npm --workspace=apps/collector-api test",
+    "bench": "node benchmarks/loadTestIngest.js"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2"
+  }
+}

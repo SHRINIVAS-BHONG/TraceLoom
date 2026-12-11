@@ -1,0 +1,7 @@
+{
+  "name": "@traceloom/sdk",
+  "version": "1.0.0",
+  "type": "module",
+  "main": "index.js",
+  "description": "Zero-dependency AsyncLocalStorage OpenTelemetry-style instrumentation SDK for TraceLoom"
+}

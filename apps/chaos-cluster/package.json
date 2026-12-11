@@ -1,0 +1,14 @@
+{
+  "name": "@traceloom/chaos-cluster",
+  "version": "1.0.0",
+  "type": "module",
+  "main": "index.js",
+  "scripts": {
+    "dev": "node index.js",
+    "start": "node index.js"
+  },
+  "dependencies": {
+    "@traceloom/sdk": "file:../../packages/sdk",
+    "express": "^4.21.2"
+  }
+}

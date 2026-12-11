@@ -1,0 +1,16 @@
+services:
+  mongo:
+    image: mongo:7
+    container_name: traceloom-mongo
+    ports:
+      - "27017:27017"
+    volumes:
+      - traceloom_mongo_data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--eval", "db.adminCommand('ping').ok"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  traceloom_mongo_data:
